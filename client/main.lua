@@ -2,99 +2,106 @@
 local sharedConfig = require 'config.shared'
 ---@type WeedClientConfig
 local config = require 'config.client'
----@type table<string, WeedPlant[]>
-local propertyPlants = {}
 ---@type WeedPlant[]
-local outsidePlants = {}
+local plants = {}
+---@type table<integer, { prop: integer, model: integer, grounded: boolean }>
+local plantProps = {}
+---@type table<integer, true>
+local removedPlants = {}
 local currentProperty = exports.qbx_core:GetPlayerData()?.metadata?.currentPropertyId
-local plantsSpawned = false
+local refreshId = 0
 local closestTarget = 0
+---@type table<number, vector3>?
+local pendingPlantCoords
+local maxOutsidePlants = 100 -- The server refuses larger requests
 
 currentProperty = currentProperty and tostring(currentProperty) or nil
 
-local function spawnPropertyPlants()
-    if plantsSpawned or not currentProperty then return end
-
-    for i = 1, #propertyPlants[currentProperty] do
-        local plant = propertyPlants[currentProperty][i]
-        local plantProp = CreateObject(joaat(sharedConfig.plants[plant.sort].stages[plant.stage]), plant.coords.x, plant.coords.y, plant.coords.z, false, false, false)
-        while not plantProp do
-            Wait(0)
-        end
-
-        PlaceObjectOnGroundProperly(plantProp)
-        Wait(10)
-        FreezeEntityPosition(plantProp, true)
-        SetEntityAsMissionEntity(plantProp, false, false)
-    end
-
-    plantsSpawned = true
+---@param plantId integer
+local function deletePlantProp(plantId)
+    DeleteObject(plantProps[plantId].prop)
+    plantProps[plantId] = nil
 end
 
-local function spawnOutsidePlants()
-    if plantsSpawned or currentProperty then return end
-
-    for i = 1, #outsidePlants do
-        local plant = outsidePlants[i]
-        local plantProp = CreateObject(joaat(sharedConfig.plants[plant.sort].stages[plant.stage]), plant.coords.x, plant.coords.y, plant.coords.z, false, false, false)
-        while not plantProp do
-            Wait(0)
-        end
-
-        PlaceObjectOnGroundProperly(plantProp)
-        Wait(10)
-        FreezeEntityPosition(plantProp, true)
-        SetEntityAsMissionEntity(plantProp, false, false)
+local function clearPlants()
+    refreshId += 1
+    plants = {}
+    for plantId in pairs(plantProps) do
+        deletePlantProp(plantId)
     end
-
-    plantsSpawned = true
 end
 
----@param plantStage 1 | 2 | 3 | 4 | 5 | 6 | 7
----@param plantData WeedPlant
-local function deleteClosestPlant(plantStage, plantData)
-    if not plantStage or not plantData then return end
+---@param prop integer
+---@return boolean isFinal false while the ground around the plant is not loaded
+local function placeOnGround(prop)
+    local isFinal = HasCollisionLoadedAroundEntity(prop)
+    PlaceObjectOnGroundProperly(prop)
+    FreezeEntityPosition(prop, true)
+    return isFinal
+end
 
-    local closestPlant = GetClosestObjectOfType(plantData.coords.x, plantData.coords.y, plantData.coords.z, 3.5, joaat(sharedConfig.plants[plantData.sort].stages[plantStage]), false, false, false)
-    if closestPlant == 0 then return end
+---@param newPlants WeedPlant[]
+---@param request integer
+local function showPlants(newPlants, request)
+    for i = #newPlants, 1, -1 do
+        if removedPlants[newPlants[i].id] then table.remove(newPlants, i) end
+    end
 
-    DeleteObject(closestPlant)
+    local shown = {}
+    for i = 1, #newPlants do
+        shown[newPlants[i].id] = true
+    end
+
+    for plantId in pairs(plantProps) do
+        if not shown[plantId] then
+            deletePlantProp(plantId)
+        end
+    end
+
+    plants = newPlants
+
+    for i = 1, #newPlants do
+        local plant = newPlants[i]
+        local current = plantProps[plant.id]
+        local model = joaat(sharedConfig.plants[plant.sort].stages[plant.stage])
+
+        if not current or current.model ~= model or not DoesEntityExist(current.prop) then
+            local loaded = pcall(lib.requestModel, model, 5000)
+            if request ~= refreshId then return end
+
+            if (loaded or not current) and not removedPlants[plant.id] then
+                if current then deletePlantProp(plant.id) end
+
+                local prop = CreateObject(model, plant.coords.x, plant.coords.y, plant.coords.z, false, false, false)
+                SetModelAsNoLongerNeeded(model)
+                if prop ~= 0 then
+                    plantProps[plant.id] = { prop = prop, model = model, grounded = placeOnGround(prop) }
+                end
+
+                Wait(0)
+                if request ~= refreshId then return end
+            end
+        elseif not current.grounded then
+            SetEntityCoords(current.prop, plant.coords.x, plant.coords.y, plant.coords.z, false, false, false, false)
+            current.grounded = placeOnGround(current.prop)
+        end
+    end
 end
 
 ---@param property string
-local function despawnPropertyPlants(property)
-    if not plantsSpawned or not property or not propertyPlants[property] then return end
+local function refreshPropertyPlants(property)
+    if not property or currentProperty ~= property then return end
 
-    for i = 1, #propertyPlants[property] do
-        local plantData = propertyPlants[property][i]
-        for stage = 1, #sharedConfig.plants[plantData.sort].stages do
-            deleteClosestPlant(stage, plantData)
-        end
-    end
+    refreshId += 1
+    local request = refreshId
+    local newPlants = lib.callback.await('qbx_weed:server:getPropertyPlants', false, property)
+    if request ~= refreshId then return end
 
-    propertyPlants[property] = {}
-    plantsSpawned = false
-end
-
----@param property string
-local function despawnOutsidePlants(property)
-    if not plantsSpawned or property then return end
-
-    for i = 1, #outsidePlants do
-        local plantData = outsidePlants[i]
-        for stage = 1, #sharedConfig.plants[plantData.sort].stages do
-            deleteClosestPlant(stage, plantData)
-        end
-    end
-
-    outsidePlants = {}
-    plantsSpawned = false
+    showPlants(newPlants, request)
 end
 
 local function updatePlantStats()
-    if not plantsSpawned then return 1000 end
-
-    local tbl = currentProperty and propertyPlants[currentProperty] or outsidePlants
+    local tbl = plants
     local sleep = 1000
     for i = 1, #tbl do
         local plant = tbl[i]
@@ -187,7 +194,6 @@ local function placePlant(type, item)
         return exports.qbx_core:Notify(locale('error.cant_place_here'), 'error')
     end
 
-    LocalPlayer.state:set('invBusy', true, true)
     if lib.progressCircle({
         duration = 8000,
         position = 'bottom',
@@ -218,11 +224,11 @@ exports('placePlant', placePlant)
 RegisterNetEvent('qbx_weed:client:placePlant', placePlant)
 
 local function foodPlant()
-    if closestTarget == 0 then
+    local data = plants[closestTarget]
+    if not data then
         return exports.qbx_core:Notify(locale('error.not_safe_here'), 'error')
     end
 
-    local data = currentProperty and propertyPlants[currentProperty][closestTarget] or outsidePlants[closestTarget]
     local plyDistance = #(GetEntityCoords(cache.ped) - data.coords)
     if plyDistance >= 1.0 then
         return exports.qbx_core:Notify(locale('error.cant_place_here'), 'error')
@@ -232,7 +238,6 @@ local function foodPlant()
         return exports.qbx_core:Notify(locale('error.not_need_nutrition'), 'error')
     end
 
-    LocalPlayer.state:set('invBusy', true, true)
     if lib.progressCircle({
             duration = math.random(4000, 8000),
             position = 'bottom',
@@ -262,93 +267,84 @@ end
 exports('foodPlant', foodPlant)
 RegisterNetEvent('qbx_weed:client:foodPlant', foodPlant)
 
-RegisterNetEvent('qbx_core:client:onSetMetaData', function(meta, oldValue, value)
+RegisterNetEvent('qbx_core:client:onSetMetaData', function(meta, _, value)
     if meta ~= 'currentPropertyId' then return end
 
     currentProperty = value and tostring(value) or nil
+    clearPlants()
 
-    if currentProperty then
-        despawnOutsidePlants(oldValue)
+    if not currentProperty then return end
 
-        Wait(1000)
-
-        local plants = lib.callback.await('qbx_weed:server:getPropertyPlants', false, currentProperty)
-        propertyPlants[currentProperty] = plants
-        spawnPropertyPlants()
-    else
-        despawnPropertyPlants(oldValue)
-
-        Wait(1000)
-
-        propertyPlants[oldValue] = nil
-
-        Wait(2000) -- Wait for server to send outsidePlants
-
-        spawnOutsidePlants()
-    end
-end)
-
-RegisterNetEvent('qbx_weed:client:refreshPropertyPlants', function(property)
-    if not currentProperty or currentProperty ~= property then return end
-
-    despawnPropertyPlants(currentProperty)
-    despawnOutsidePlants(currentProperty)
-
+    local property = currentProperty
     Wait(1000)
-
-    local plants = lib.callback.await('qbx_weed:server:getPropertyPlants', false, property)
-    propertyPlants[currentProperty] = plants
-    spawnPropertyPlants()
+    refreshPropertyPlants(property)
 end)
 
+RegisterNetEvent('QBCore:Client:OnPlayerUnload', function()
+    currentProperty = nil
+    clearPlants()
+end)
+
+RegisterNetEvent('qbx_weed:client:refreshPropertyPlants', refreshPropertyPlants)
+
+-- Outside plants are updated by the next refreshOutsidePlants
 RegisterNetEvent('qbx_weed:client:refreshPlantStats', function()
-    despawnPropertyPlants(currentProperty)
-    despawnOutsidePlants(currentProperty)
-
-    Wait(1000)
-
-    if currentProperty then
-        local plants = lib.callback.await('qbx_weed:server:getPropertyPlants', false, currentProperty)
-        propertyPlants[currentProperty] = plants
-        spawnPropertyPlants()
-    else
-        spawnOutsidePlants()
-    end
+    refreshPropertyPlants(currentProperty)
 end)
 
----@param plants table<number, vector3>
-RegisterNetEvent('qbx_weed:client:refreshOutsidePlants', function(plants)
-    if source == '' or GetInvokingResource() then return end
+---@param plantId integer
+RegisterNetEvent('qbx_weed:client:outsidePlantRemoved', function(plantId)
+    removedPlants[plantId] = true
+    if plantProps[plantId] then deletePlantProp(plantId) end
 
-    if currentProperty then
-        if table.type(outsidePlants) ~= 'empty' then
-            despawnOutsidePlants(currentProperty)
-        end
-
-        return
+    local remaining = {}
+    for i = 1, #plants do
+        if plants[i].id ~= plantId then remaining[#remaining + 1] = plants[i] end
     end
+    plants = remaining
+end)
 
-    despawnOutsidePlants(currentProperty)
+---@param plantCoords table<number, vector3>
+RegisterNetEvent('qbx_weed:client:refreshOutsidePlants', function(plantCoords)
+    if source == '' or GetInvokingResource() then return end
+    if currentProperty then return end
 
-    Wait(1000)
+    local isWaiting = pendingPlantCoords ~= nil
+    pendingPlantCoords = plantCoords
+    if isWaiting then return end
+
+    Wait(1000) -- The player may still be teleporting out of a property
+    plantCoords, pendingPlantCoords = pendingPlantCoords, nil
+    if currentProperty then return end
+
+    refreshId += 1
+    local request = refreshId
 
     local closePlants = {}
+    local distances = {}
     local playerCoords = GetEntityCoords(cache.ped)
-    for k, v in pairs(plants) do
-        if #(playerCoords - v) < config.outsidePlantsDistance then
+    for k, v in pairs(plantCoords) do
+        distances[k] = #(playerCoords - v)
+        if distances[k] < config.outsidePlantsDistance then
             closePlants[#closePlants + 1] = k
         end
     end
 
-    outsidePlants = lib.callback.await('qbx_weed:server:getOutsidePlants', false, closePlants)
-    spawnOutsidePlants()
+    if #closePlants > maxOutsidePlants then
+        table.sort(closePlants, function(a, b) return distances[a] < distances[b] end)
+        closePlants = table.move(closePlants, 1, maxOutsidePlants, 1, {})
+    end
+
+    local newPlants = lib.callback.await('qbx_weed:server:getOutsidePlants', false, closePlants)
+    if request ~= refreshId then return end
+
+    showPlants(newPlants, request)
 end)
 
 AddEventHandler('onResourceStop', function(resource)
     if resource ~= GetCurrentResourceName() then return end
 
-    despawnPropertyPlants(currentProperty)
-    despawnOutsidePlants(currentProperty)
+    clearPlants()
 end)
 
 CreateThread(function()
