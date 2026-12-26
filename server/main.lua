@@ -8,6 +8,26 @@ local clientConfig = require 'config.client'
 local outsidePlants = {}
 local plantLocks = {}
 
+---@param plant { sort: string, stage: integer }
+---@return boolean
+local function hasKnownStage(plant)
+    local plantConfig = sharedConfig.plants[plant.sort]
+    return plantConfig ~= nil and plantConfig.stages[plant.stage] ~= nil
+end
+
+---@param row table
+---@return WeedPlant?
+local function parsePlant(row)
+    local coords = json.decode(row.coords)
+    if not coords or not hasKnownStage(row) then
+        lib.print.warn(('Skipping weed plant %s, check its sort (%s), stage (%s) and coords in weed_plants'):format(row.id, row.sort, row.stage))
+        return
+    end
+
+    row.coords = vec3(coords.x, coords.y, coords.z)
+    return row
+end
+
 local function isValidContext(player, property)
     if property ~= nil and type(property) ~= 'string' then return false end
     if (property and sharedConfig.plantsSpawnType == 'outside') or (not property and sharedConfig.plantsSpawnType == 'property') then return false end
@@ -46,11 +66,8 @@ lib.callback.register('qbx_weed:server:getPropertyPlants', function(source, prop
     local propertyPlants = {}
     local plants = MySQL.query.await('SELECT * FROM weed_plants WHERE property = ?', { property })
 
-    for i = 1, #plants, 1 do
-        local plant = plants[i]
-        plant.coords = json.decode(plant.coords)
-        plant.coords = vec3(plant.coords.x, plant.coords.y, plant.coords.z)
-        propertyPlants[#propertyPlants + 1] = plant
+    for i = 1, #plants do
+        propertyPlants[#propertyPlants + 1] = parsePlant(plants[i])
     end
 
     return propertyPlants
@@ -72,9 +89,7 @@ lib.callback.register('qbx_weed:server:getOutsidePlants', function(source, ids)
         if knownCoords and #(playerCoords - knownCoords) <= clientConfig.outsidePlantsDistance + 10.0 then
             local plant = MySQL.prepare.await('SELECT * FROM weed_plants WHERE id = ? AND property IS NULL', {id})
             if plant then
-                plant.coords = json.decode(plant.coords)
-                plant.coords = vec3(plant.coords.x, plant.coords.y, plant.coords.z)
-                plants[#plants + 1] = plant
+                plants[#plants + 1] = parsePlant(plant)
             end
         end
     end
@@ -121,6 +136,7 @@ RegisterNetEvent('qbx_weed:server:placePlant', function(coords, sort, property, 
             return
         end
         outsidePlants[id] = coords
+        TriggerClientEvent('qbx_weed:client:refreshOutsidePlants', -1, outsidePlants)
     end
 end)
 
@@ -140,6 +156,7 @@ RegisterNetEvent('qbx_weed:server:removeDeadPlant', function(property, plantId)
         TriggerClientEvent('qbx_weed:client:refreshPropertyPlants', -1, property)
     else
         outsidePlants[plantId] = nil
+        TriggerClientEvent('qbx_weed:client:outsidePlantRemoved', -1, plantId)
     end
 end)
 
@@ -163,7 +180,7 @@ end
 
 ---@param plant WeedPlant
 local function growPlant(plant)
-    if plant.health <= 50 then return end
+    if plant.health <= 50 or not hasKnownStage(plant) then return end
 
     local grow = math.random(config.randomGrowAmount.min, config.randomGrowAmount.max)
     if plant.stageProgress + grow < 100 then
@@ -173,8 +190,7 @@ local function growPlant(plant)
 
     if plant.stage == #sharedConfig.plants[plant.sort].stages then return end
 
-    MySQL.update.await('UPDATE weed_plants SET stage = ? WHERE id = ?', { plant.stage + 1, plant.id })
-    MySQL.update.await('UPDATE weed_plants SET stageProgress = ? WHERE id = ?', { 0, plant.id })
+    MySQL.update.await('UPDATE weed_plants SET stage = ?, stageProgress = 0 WHERE id = ?', { plant.stage + 1, plant.id })
 end
 
 ---@param property? string
@@ -218,6 +234,7 @@ RegisterNetEvent('qbx_weed:server:harvestPlant', function(property, plantId)
         TriggerClientEvent('qbx_weed:client:refreshPropertyPlants', -1, property)
     else
         outsidePlants[plantId] = nil
+        TriggerClientEvent('qbx_weed:client:outsidePlantRemoved', -1, plantId)
     end
 end)
 
@@ -268,10 +285,10 @@ CreateThread(function()
 
     local plants = MySQL.query.await('SELECT * FROM weed_plants WHERE property IS NULL')
     for i = 1, #plants do
-        local plant = plants[i]
-        plant.coords = json.decode(plant.coords)
-        plant.coords = vec3(plant.coords.x, plant.coords.y, plant.coords.z)
-        outsidePlants[plant.id] = plant.coords
+        local plant = parsePlant(plants[i])
+        if plant then
+            outsidePlants[plant.id] = plant.coords
+        end
     end
 
     local sleep = config.outsidePlantsRefreshInterval * 1000
@@ -282,30 +299,35 @@ CreateThread(function()
     end
 end)
 
-CreateThread(function()
-    local sleep = config.plantFoodCheckInterval * 1000
-    while true do
-        local plants = MySQL.query.await('SELECT id, food, health FROM weed_plants')
-        for i = 1, #plants do
-            checkPlantFood(plants[i])
-        end
-
-        TriggerClientEvent('qbx_weed:client:refreshPlantStats', -1)
-
-        Wait(sleep)
+local function checkPlantsFood()
+    local plants = MySQL.query.await('SELECT id, food, health FROM weed_plants')
+    for i = 1, #plants do
+        checkPlantFood(plants[i])
     end
-end)
 
-CreateThread(function()
-    local sleep = config.plantGrowInterval * 1000
-    while true do
-        local plants = MySQL.query.await('SELECT id, stage, sort, health, stageProgress FROM weed_plants')
-        for i = 1, #plants do
-            growPlant(plants[i])
-        end
+    TriggerClientEvent('qbx_weed:client:refreshPlantStats', -1)
+end
 
-        TriggerClientEvent('qbx_weed:client:refreshPlantStats', -1)
-
-        Wait(sleep)
+local function growPlants()
+    local plants = MySQL.query.await('SELECT id, stage, sort, health, stageProgress FROM weed_plants')
+    for i = 1, #plants do
+        growPlant(plants[i])
     end
-end)
+
+    TriggerClientEvent('qbx_weed:client:refreshPlantStats', -1)
+end
+
+---@param seconds integer
+---@param round function
+local function repeatEvery(seconds, round)
+    CreateThread(function()
+        while true do
+            -- In a thread of its own, a round that fails or gets no answer from the database doesn't stop the next one
+            CreateThread(round)
+            Wait(seconds * 1000)
+        end
+    end)
+end
+
+repeatEvery(config.plantFoodCheckInterval, checkPlantsFood)
+repeatEvery(config.plantGrowInterval, growPlants)
